@@ -1,0 +1,207 @@
+# Publishes a new Swift Package Manager release of this package.
+#
+# Updates the binary target's url + checksum in Package.swift to point at the
+# zip that Jenkins uploaded to public.releases.juspay.in, commits it to main and
+# pushes a tag that SPM consumers can resolve.
+#
+# Trigger: workflow_dispatch only.
+#   - Jenkins starts it after the S3 upload is verified
+#     (scripts/spm_dispatch.sh, as the GitHub App with "Actions: write").
+#   - It can also be run by hand from the Actions tab.
+#
+# The same file can be dropped into every <sdk>-ios package repo: only SDK_NAME
+# (and, if needed, RELEASE_PATH) changes.
+#
+# Pushes with the built-in GITHUB_TOKEN: no secrets need to be configured in
+# this repo. (If main gets a branch protection rule or ruleset, GitHub Actions
+# must be allowed to bypass it, or the push is rejected.)
+#
+# DRY RUN (the default): logs the received event and everything the release
+# would do, but never commits, tags or pushes. To publish for real, set the
+# repository variable SPM_RELEASE_DRY_RUN to "false"
+# (Settings -> Secrets and variables -> Actions -> Variables).
+
+name: Release Swift Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SDK version uploaded to S3 (e.g. 2.2.10 or 2.2.10.3)"
+        required: true
+        type: string
+      tag:
+        description: "Override the git tag (default: 2.2.10 -> 2.2.10, 2.2.10.3 -> 2.2.10-rc.3)"
+        required: false
+        type: string
+
+# Never run two releases of this repo at the same time.
+concurrency:
+  group: spm-release
+  cancel-in-progress: false
+
+env:
+  SDK_NAME: HyperSDK                # binaryTarget name == zip file name
+  RELEASE_PATH: release/ios/hyper-sdk
+  BASE_URL: https://public.releases.juspay.in
+  # Dry run unless the repository variable SPM_RELEASE_DRY_RUN is exactly "false".
+  DRY_RUN: ${{ vars.SPM_RELEASE_DRY_RUN != 'false' }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write               # lets GITHUB_TOKEN push the commit and tag
+    steps:
+      - name: Log received event
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUTS: ${{ toJSON(inputs) }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          echo "Event:      $EVENT_NAME"
+          echo "Started by: $SENDER"
+          echo "Inputs:     $INPUTS"
+          echo "Repo / ref: $GITHUB_REPOSITORY @ $GITHUB_REF"
+          echo "SDK name:   $SDK_NAME"
+          echo "Dry run:    $DRY_RUN"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "::notice::DRY RUN: nothing will be committed, tagged or pushed"
+          fi
+
+      - name: Resolve version and tag
+        id: meta
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG_OVERRIDE: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid version '$VERSION'"; exit 1
+          fi
+          if [[ -n "$TAG_OVERRIDE" ]]; then
+            # Same strictness as the version: semver, optional pre-release (e.g. 2.2.10-test.1).
+            if [[ ! "$TAG_OVERRIDE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+              echo "::error::Invalid tag '$TAG_OVERRIDE'"; exit 1
+            fi
+            TAG="$TAG_OVERRIDE"
+          elif [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ ]]; then
+            # SPM needs semver; a 4th component becomes a pre-release tag.
+            TAG="${BASH_REMATCH[1]}-rc.${BASH_REMATCH[2]}"
+          else
+            TAG="$VERSION"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"         >> "$GITHUB_OUTPUT"
+          echo "zip_url=$BASE_URL/$RELEASE_PATH/$VERSION/$SDK_NAME.zip" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION  ->  Tag: $TAG"
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0              # full history + tags, for the tag check
+          persist-credentials: false  # don't leave the token in .git/config; only the push step gets it
+
+      - name: Fail if tag already exists
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          echo "Latest commit on main: $(git log -1 --format='%h %s')"
+          echo "Latest tags: $(git tag --sort=-creatordate | head -5 | tr '\n' ' ')"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "::warning::Tag $TAG already exists (a real release would stop here)"
+            else
+              echo "::error::Tag $TAG already exists"; exit 1
+            fi
+          else
+            echo "Tag $TAG is free"
+          fi
+
+      - name: Download zip and compute checksum
+        id: checksum
+        env:
+          ZIP_URL: ${{ steps.meta.outputs.zip_url }}
+        run: |
+          set -euo pipefail
+          echo "Downloading $ZIP_URL"
+          # CDN may lag behind the S3 upload: retry for up to ~5 minutes.
+          curl -fsSL --retry 30 --retry-delay 10 --retry-all-errors -o sdk.zip "$ZIP_URL"
+          unzip -tq sdk.zip >/dev/null   # sanity check: it is a valid zip
+          # Same value as `swift package compute-checksum` (SHA-256 of the file).
+          CHECKSUM=$(sha256sum sdk.zip | cut -d' ' -f1)
+          echo "Downloaded $(wc -c < sdk.zip) bytes"
+          rm sdk.zip
+          echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
+          echo "Checksum: $CHECKSUM"
+
+      - name: Update Package.swift
+        env:
+          ZIP_URL: ${{ steps.meta.outputs.zip_url }}
+          CHECKSUM: ${{ steps.checksum.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          # Rewrite url + checksum of the binaryTarget named $SDK_NAME only.
+          perl -0pi -e 's{(name:\s*"\Q$ENV{SDK_NAME}\E",\s*url:\s*")[^"]*(",\s*checksum:\s*")[^"]*(")}{$1$ENV{ZIP_URL}$2$ENV{CHECKSUM}$3}' Package.swift
+          grep -qF "$ZIP_URL" Package.swift  || { echo "::error::url not updated";      exit 1; }
+          grep -qF "$CHECKSUM" Package.swift || { echo "::error::checksum not updated"; exit 1; }
+          git diff
+
+      - name: Dry run - what would be pushed
+        if: env.DRY_RUN == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if git diff --quiet; then
+            echo "Package.swift already points at $VERSION: no commit would be made"
+          else
+            echo "Would commit: \"Updated Package for version $VERSION\""
+          fi
+          echo "Would create tag: $TAG"
+          echo "Would push to:    main and refs/tags/$TAG"
+          echo "::notice::DRY RUN finished. Set repository variable SPM_RELEASE_DRY_RUN=false to publish for real."
+
+      - name: Commit, tag and push
+        if: env.DRY_RUN != 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Commit as the GitHub Actions bot (its fixed noreply identity).
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet; then
+            echo "Package.swift already points at $VERSION; tagging current commit."
+          else
+            git commit -am "Updated Package for version $VERSION"
+          fi
+          git tag -a "$TAG" -m "$SDK_NAME $VERSION"
+
+          # Credentials are not persisted by checkout: pass the token to these pushes only.
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin HEAD:main
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin "refs/tags/$TAG"
+
+      - name: Summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ZIP_URL: ${{ steps.meta.outputs.zip_url }}
+          CHECKSUM: ${{ steps.checksum.outputs.checksum }}
+        run: |
+          {
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "### DRY RUN: $SDK_NAME $VERSION (nothing pushed)"
+            else
+              echo "### $SDK_NAME $VERSION released"
+            fi
+            echo "- Tag: \`$TAG\`"
+            echo "- Zip: $ZIP_URL"
+            echo "- Checksum: \`$CHECKSUM\`"
+          } >> "$GITHUB_STEP_SUMMARY"
