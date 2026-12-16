@@ -101,6 +101,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0              # full history + tags, for the tag check
+          persist-credentials: false  # don't leave the token in .git/config; only the push step gets it
 
       - name: Fail if tag already exists
         env:
@@ -167,6 +168,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Commit as the GitHub Actions bot (its fixed noreply identity).
@@ -179,18 +181,27 @@ jobs:
             git commit -am "Updated Package for version $VERSION"
           fi
           git tag -a "$TAG" -m "$SDK_NAME $VERSION"
-          git push origin HEAD:main
-          git push origin "refs/tags/$TAG"
+
+          # Credentials are not persisted by checkout: pass the token to these pushes only.
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin HEAD:main
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin "refs/tags/$TAG"
 
       - name: Summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ZIP_URL: ${{ steps.meta.outputs.zip_url }}
+          CHECKSUM: ${{ steps.checksum.outputs.checksum }}
         run: |
           {
             if [[ "$DRY_RUN" == "true" ]]; then
-              echo "### DRY RUN: $SDK_NAME ${{ steps.meta.outputs.version }} (nothing pushed)"
+              echo "### DRY RUN: $SDK_NAME $VERSION (nothing pushed)"
             else
-              echo "### $SDK_NAME ${{ steps.meta.outputs.version }} released"
+              echo "### $SDK_NAME $VERSION released"
             fi
-            echo "- Tag: \`${{ steps.meta.outputs.tag }}\`"
-            echo "- Zip: ${{ steps.meta.outputs.zip_url }}"
-            echo "- Checksum: \`${{ steps.checksum.outputs.checksum }}\`"
+            echo "- Tag: \`$TAG\`"
+            echo "- Zip: $ZIP_URL"
+            echo "- Checksum: \`$CHECKSUM\`"
           } >> "$GITHUB_STEP_SUMMARY"
