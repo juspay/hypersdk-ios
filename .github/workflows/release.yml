@@ -5,8 +5,8 @@
 # Points the binary target in Package.swift at the new zip, commits to main
 # and pushes the tag (2.2.10 -> 2.2.10, 2.2.10.3 -> 2.2.10-rc.3).
 #
-# Runs as a dry run (no commit, tag or push) unless the repository variable
-# SPM_RELEASE_DRY_RUN is set to "false".
+# Set the repository variable SPM_RELEASE_DRY_RUN to "true" for a dry run
+# (logs only: no commit, tag or push).
 
 name: Release Swift Package
 
@@ -22,7 +22,7 @@ env:
   SDK_NAME: HyperSDK                # binaryTarget name == zip file name
   RELEASE_PATH: release/ios/hyper-sdk
   BASE_URL: https://public.releases.juspay.in
-  DRY_RUN: ${{ vars.SPM_RELEASE_DRY_RUN != 'false' }}
+  DRY_RUN: ${{ vars.SPM_RELEASE_DRY_RUN == 'true' }}
 
 jobs:
   release:
@@ -138,7 +138,7 @@ jobs:
           fi
           echo "Would create tag: $TAG"
           echo "Would push to:    main and refs/tags/$TAG"
-          echo "::notice::DRY RUN finished. Set repository variable SPM_RELEASE_DRY_RUN=false to publish for real."
+          echo "::notice::DRY RUN finished. Remove the repository variable SPM_RELEASE_DRY_RUN (or set it to false) to publish for real."
 
       - name: Commit, tag and push
         if: env.DRY_RUN != 'true'
