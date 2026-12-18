@@ -5,6 +5,10 @@
 # Points the binary target in Package.swift at the new zip, commits to main
 # and pushes the tag (2.2.10 -> 2.2.10, 2.2.10.3 -> 2.2.10-rc.3).
 #
+# Pushes as the GitHub App (so it can bypass the rules on main). Needs, in the
+# "production" environment: variable HYPER_SDK_APP_CLIENT_ID and secret
+# HYPER_SDK_APP_PRIVATE_KEY.
+#
 # Set the repository variable SPM_RELEASE_DRY_RUN to "true" for a dry run
 # (logs only: no commit, tag or push).
 
@@ -27,8 +31,9 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: production
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Log received event
         env:
@@ -72,6 +77,14 @@ jobs:
           echo "tag=$TAG"         >> "$GITHUB_OUTPUT"
           echo "zip_url=$BASE_URL/$RELEASE_PATH/$VERSION/$SDK_NAME.zip" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION  ->  Tag: $TAG"
+
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HYPER_SDK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HYPER_SDK_APP_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -145,11 +158,13 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BOT_ID=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          git config user.name  "${APP_SLUG}[bot]"
+          git config user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
 
           if git diff --quiet; then
             echo "Package.swift already points at $VERSION; tagging current commit."
@@ -159,7 +174,7 @@ jobs:
           git tag -a "$TAG" -m "$SDK_NAME $VERSION"
 
           # Checkout doesn't persist credentials, so authenticate the pushes here.
-          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin HEAD:main
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin "refs/tags/$TAG"
