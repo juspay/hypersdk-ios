@@ -22,8 +22,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "HyperSDK",
-            url: "https://public.releases.juspay.in/release/ios/hyper-sdk/2.2.10.2/HyperSDK.zip",
-            checksum: "e80ed0984c01349cba290a1f7e3936ade840c22cdaf9140a7e468bd38d5e811f"
+            url: "https://public.releases.juspay.in/release/ios/hyper-sdk/2.2.10.3/HyperSDK.zip",
+            checksum: "3bde34250341f4fa1d199b0e6c3db7929063c51f1bc3719de5840d9605b4fc22"
         ),
         .binaryTarget(
             name: "AirborneSDK",
