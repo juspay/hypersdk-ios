@@ -17,18 +17,18 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(name: "HyperCore", url: "https://github.com/juspay/hypercore-ios.git", .exact("1.0.7"))
+        .package(name: "HyperCore", url: "https://github.com/juspay/hypercore-ios.git", .exact("1.0.9"))
     ],
     targets: [
         .binaryTarget(
             name: "HyperSDK",
-            url: "https://public.releases.juspay.in/release/ios/hyper-sdk/2.2.10.3/HyperSDK.zip",
-            checksum: "3bde34250341f4fa1d199b0e6c3db7929063c51f1bc3719de5840d9605b4fc22"
+            url: "https://public.releases.juspay.in/release/ios/hyper-sdk/2.2.10.4/HyperSDK.zip",
+            checksum: "bbc116ce827cec2c94b872b84eab2c2d452ee357dfaca0a0c74a8672625ed711"
         ),
         .binaryTarget(
             name: "AirborneSDK",
-            url: "https://public.releases.juspay.in/release/ios/airborne/0.45.0/Airborne.zip",
-            checksum: "88b5b587df39c41addb942be019cce65e98e0ac90357a2104559056fb6186109"
+            url: "https://public.releases.juspay.in/release/ios/airborne/0.52.3/Airborne.zip",
+            checksum: "15b44d71e625914060180fb70958fc37bf8d0718870821ae60ac9ebdd7d38a14"
         ),
         .binaryTarget(
             name: "JuspaySafeBrowser",
