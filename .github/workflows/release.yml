@@ -2,8 +2,9 @@
 #
 # Triggered by a repository_dispatch event "sdk-released" from Jenkins, with
 # payload {"version": "2.2.10.3"} and an optional {"tag": "..."}.
-# Points the binary target in Package.swift at the new zip, commits to main
-# and pushes the tag (2.2.10 -> 2.2.10, 2.2.10.3 -> 2.2.10-rc.3).
+# Points the binary target in Package.swift at the new zip, sets the HyperCore,
+# Airborne and JuspaySafeBrowser versions from the SDK's Info.plist, commits to
+# main and pushes the tag (2.2.10 -> 2.2.10, 2.2.10.3 -> 2.2.10-rc.3).
 #
 # Pushes as the GitHub App (so it can bypass the rules on main). Needs, in the
 # "production" environment: variable HYPER_SDK_APP_CLIENT_ID and secret
@@ -26,6 +27,7 @@ env:
   SDK_NAME: HyperSDK                # binaryTarget name == zip file name
   RELEASE_PATH: release/ios/hyper-sdk
   BASE_URL: https://public.releases.juspay.in
+  HYPER_CORE_REPO: https://github.com/juspay/hypercore-ios.git
   DRY_RUN: ${{ vars.SPM_RELEASE_DRY_RUN == 'true' }}
 
 jobs:
@@ -122,20 +124,80 @@ jobs:
           # Same value as `swift package compute-checksum`.
           CHECKSUM=$(sha256sum sdk.zip | cut -d' ' -f1)
           echo "Downloaded $(wc -c < sdk.zip) bytes"
-          rm sdk.zip
           echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
           echo "Checksum: $CHECKSUM"
+
+      - name: Read dependency versions from Info.plist
+        id: deps
+        run: |
+          set -euo pipefail
+          # The plist is binary, so parse it with plistlib (no plutil on Linux).
+          python3 -I - > deps.txt <<'PY'
+          import os, plistlib, re, sys, zipfile
+
+          sdk = os.environ["SDK_NAME"]
+          path = f"{sdk}.xcframework/ios-arm64/{sdk}.framework/Info.plist"
+          with zipfile.ZipFile("sdk.zip") as z:
+              try:
+                  info = plistlib.loads(z.read(path))
+              except KeyError:
+                  sys.exit(f"::error::{path} not found in zip")
+
+          keys = ("hyper_core_version", "airborne_version", "juspay_safe_version")
+          bad = [k for k in keys
+                 if not re.fullmatch(r"[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?", str(info.get(k, "")))]
+          if bad:
+              sys.exit("::error::Missing or invalid in Info.plist: "
+                       + ", ".join(f"{k}={info.get(k)!r}" for k in bad))
+          for k in keys:
+              print(f"{k}={info[k]}")
+          PY
+          cat deps.txt
+          cat deps.txt >> "$GITHUB_OUTPUT"
+          rm sdk.zip deps.txt
 
       - name: Update Package.swift
         env:
           ZIP_URL: ${{ steps.meta.outputs.zip_url }}
           CHECKSUM: ${{ steps.checksum.outputs.checksum }}
+          HYPER_CORE_VERSION: ${{ steps.deps.outputs.hyper_core_version }}
+          AIRBORNE_VERSION: ${{ steps.deps.outputs.airborne_version }}
+          JUSPAY_SAFE_VERSION: ${{ steps.deps.outputs.juspay_safe_version }}
         run: |
           set -euo pipefail
-          # Rewrite url + checksum of the binaryTarget named $SDK_NAME.
-          perl -0pi -e 's{(name:\s*"\Q$ENV{SDK_NAME}\E",\s*url:\s*")[^"]*(",\s*checksum:\s*")[^"]*(")}{$1$ENV{ZIP_URL}$2$ENV{CHECKSUM}$3}' Package.swift
-          grep -qF "$ZIP_URL" Package.swift  || { echo "::error::url not updated";      exit 1; }
-          grep -qF "$CHECKSUM" Package.swift || { echo "::error::checksum not updated"; exit 1; }
+
+          # Rewrite url + checksum of a binaryTarget: <target name> <url> <checksum>
+          update_binary_target() {
+            NAME="$1" URL="$2" SUM="$3" perl -0pi -e '
+              $n = s{(name:\s*"\Q$ENV{NAME}\E",\s*url:\s*")[^"]*(",\s*checksum:\s*")[^"]*(")}{$1$ENV{URL}$2$ENV{SUM}$3};
+              END { exit($n ? 0 : 1) }' Package.swift \
+              || { echo "::error::binaryTarget $1 not found in Package.swift"; exit 1; }
+          }
+
+          # Download a dependency zip and update its target: <target name> <url>
+          update_dependency() {
+            echo "Downloading $2"
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o dep.zip "$2" \
+              || { echo "::error::Could not download $2"; exit 1; }
+            unzip -tq dep.zip >/dev/null
+            local sum
+            sum=$(sha256sum dep.zip | cut -d' ' -f1)
+            rm dep.zip
+            update_binary_target "$1" "$2" "$sum"
+          }
+
+          update_binary_target "$SDK_NAME" "$ZIP_URL" "$CHECKSUM"
+          update_dependency AirborneSDK "$BASE_URL/release/ios/airborne/$AIRBORNE_VERSION/Airborne.zip"
+          update_dependency JuspaySafeBrowser "$BASE_URL/release/ios/juspay-safe-browser/$JUSPAY_SAFE_VERSION/JuspaySafeBrowser.zip"
+
+          # HyperCore is a source package, so its version must exist as a tag.
+          git ls-remote --exit-code --tags "$HYPER_CORE_REPO" "refs/tags/$HYPER_CORE_VERSION" >/dev/null \
+            || { echo "::error::Could not find tag $HYPER_CORE_VERSION in $HYPER_CORE_REPO"; exit 1; }
+          perl -0pi -e '
+            $n = s{(url:\s*"\Q$ENV{HYPER_CORE_REPO}\E",\s*\.exact\(")[^"]*("\))}{$1$ENV{HYPER_CORE_VERSION}$2};
+            END { exit($n ? 0 : 1) }' Package.swift \
+            || { echo "::error::HyperCore dependency not found in Package.swift"; exit 1; }
+
           git diff
 
       - name: Dry run - what would be pushed
@@ -185,6 +247,9 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           ZIP_URL: ${{ steps.meta.outputs.zip_url }}
           CHECKSUM: ${{ steps.checksum.outputs.checksum }}
+          HYPER_CORE_VERSION: ${{ steps.deps.outputs.hyper_core_version }}
+          AIRBORNE_VERSION: ${{ steps.deps.outputs.airborne_version }}
+          JUSPAY_SAFE_VERSION: ${{ steps.deps.outputs.juspay_safe_version }}
         run: |
           {
             if [[ "$DRY_RUN" == "true" ]]; then
@@ -195,4 +260,7 @@ jobs:
             echo "- Tag: \`$TAG\`"
             echo "- Zip: $ZIP_URL"
             echo "- Checksum: \`$CHECKSUM\`"
+            echo "- HyperCore: \`$HYPER_CORE_VERSION\`"
+            echo "- Airborne: \`$AIRBORNE_VERSION\`"
+            echo "- JuspaySafeBrowser: \`$JUSPAY_SAFE_VERSION\`"
           } >> "$GITHUB_STEP_SUMMARY"
